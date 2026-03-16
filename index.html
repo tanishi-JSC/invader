@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>インベーダーゲーム</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0; background: #000; color: #fff;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, "Hiragino Kaku Gothic ProN", Meiryo, sans-serif;
+      user-select: none; overflow: hidden;
+    }
+    header {
+      display: flex; justify-content: center; gap: 24px;
+      padding: 8px 12px; font-weight: 700; letter-spacing: .02em;
+    }
+    #hud span { margin: 0 8px; }
+    canvas {
+      display: block; margin: 0 auto; border: 2px solid #fff; background: #000;
+      box-shadow: 0 0 24px rgba(255,255,255,.12) inset;
+    }
+    .hint {
+      position: fixed; bottom: 8px; width: 100%; text-align: center;
+      color: #bbb; font-size: 12px; opacity: .9;
+    }
+  </style>
+</head>
+<body>
+  <header id="hud">
+    <span id="score">SCORE: 0</span>
+    <span id="lives">LIVES: 3</span>
+    <span id="level">LEVEL: 1</span>
+    <span id="status">ATK 1 • FIR 300ms • SPD 5</span>
+  </header>
+  <canvas id="game" width="480" height="640"></canvas>
+  <div class="hint">← → / A D：移動 ／ Space：ショット ／ R：リスタート</div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const hudScore = document.getElementById("score");
+    const hudLives = document.getElementById("lives");
+    const hudLevel = document.getElementById("level");
+    const hudStatus = document.getElementById("status");
+
+    const INVINCIBLE_MS = 1500;
+    const FLASH_INTERVAL_MS = 120;
+
+    const state = {
+      running: true,
+      score: 0,
+      level: 1,
+      elapsedMs: 0,
+      nextLevelMs: 20000,
+    };
+
+    const player = {
+      x: canvas.width / 2 - 20,
+      y: canvas.height - 70,
+      w: 40,
+      h: 20,
+      speed: 5,
+      maxSpeed: 10,
+      lives: 3,
+      attackPower: 1,
+      maxAttackPower: 5,
+      fireCooldownMs: 300,
+      minFireCooldownMs: 120,
+      lastShotAt: 0,
+      invincibleUntil: 0,
+      lastFlashAt: 0,
+      flashOn: false
+    };
+
+    let bullets = [];
+    let enemyBullets = [];
+    let powerUps = [];
+    let invaders = [];
+
+    const wave = {
+      rows: 5,
+      cols: 10,
+      spacingX: 36,
+      spacingY: 28,
+      offsetX: 40,
+      offsetY: 60,
+      dir: 1,
+      speedX: 1.0,
+      stepDown: 12,
+      baseHP: 1,
+      lastEnemyShotAt: 0,
+      enemyShotIntervalMs: 1200,
+      minEnemyShotIntervalMs: 350,
+      enemyBulletSpeed: 2.0,
+      enemyBulletSpeedMax: 6.0,
+      dropChance: 0.28,
+    };
+
+    // ===== 入力 =====
+    const keys = {};
+    window.addEventListener("keydown", (e) => {
+      const k = (e.key || "").toLowerCase(); // ★ 小文字で統一
+      // ★ コントロール系の既定動作を抑止（スクロールや下移動を防ぐ）
+      if (["arrowleft","arrowright","a","d"," "].includes(k)) e.preventDefault();
+
+      keys[k] = true;
+      if (!state.running && k === "r") restartGame(); // ★ R も小文字で判定
+    }, { passive: false }); // ★ preventDefaultを効かせる
+
+    window.addEventListener("keyup", (e) => {
+      const k = (e.key || "").toLowerCase(); // ★ 小文字で統一
+      keys[k] = false;
+    });
+
+    // ===== 汎用 =====
+    function clamp(v, min, max) { return Math.max(min, Math.min(max, v)); }
+    function now() { return performance.now(); }
+    function rectsIntersect(a, b) {
+      return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+    function randChoice(arr) { return arr[(Math.random() * arr.length) | 0]; }
+
+    // ===== ウェーブ生成 =====
+    function spawnWave() {
+      invaders = [];
+      const hp = wave.baseHP + Math.floor((state.level - 1) / 2);
+      const scorePerInv = 100 + (state.level - 1) * 10;
+      for (let r = 0; r < wave.rows; r++) {
+        for (let c = 0; c < wave.cols; c++) {
+          invaders.push({
+            x: wave.offsetX + c * wave.spacingX,
+            y: wave.offsetY + r * wave.spacingY,
+            w: 24,
+            h: 18,
+            hp,
+            alive: true,
+            scoreValue: scorePerInv,
+          });
+        }
+      }
+      wave.speedX = 1.0 + (state.level - 1) * 0.25;
+      wave.enemyBulletSpeed = clamp(2.0 + (state.level - 1) * 0.25, 2.0, wave.enemyBulletSpeedMax);
+      wave.enemyShotIntervalMs = clamp(1200 - (state.level - 1) * 70, wave.minEnemyShotIntervalMs, 99999);
+      wave.dir = 1;
+    }
+
+    function updateHUD() {
+      hudScore.textContent = `SCORE: ${state.score}`;
+      hudLives.textContent = `LIVES: ${player.lives}`;
+      hudLevel.textContent = `LEVEL: ${state.level}`;
+      hudStatus.textContent = `ATK ${player.attackPower} • FIR ${player.fireCooldownMs}ms • SPD ${player.speed.toFixed(1)}`;
+    }
+
+    function initGame() {
+      state.running = true;
+      state.score = 0;
+      state.level = 1;
+      state.elapsedMs = 0;
+      player.x = canvas.width / 2 - player.w / 2;
+      player.y = canvas.height - 70;
+      player.lives = 3;
+      player.speed = 5;
+      player.attackPower = 1;
+      player.fireCooldownMs = 300;
+      player.invincibleUntil = 0;
+      player.lastFlashAt = 0;
+      player.flashOn = false;
+      bullets = [];
+      enemyBullets = [];
+      powerUps = [];
+      wave.baseHP = 1;
+      wave.lastEnemyShotAt = 0;
+      spawnWave();
+      updateHUD();
+    }
+
+    function restartGame() { initGame(); }
+
+    function tryShoot() {
+      const t = now();
+      if (t - player.lastShotAt < player.fireCooldownMs) return;
+      player.lastShotAt = t;
+      bullets.push({
+        x: player.x + player.w / 2 - 2,
+        y: player.y - 10,
+        w: 4,
+        h: 10,
+        vy: -8,
+        damage: player.attackPower,
+      });
+    }
+
+    function enemyShooting() {
+      const t = now();
+      if (t - wave.lastEnemyShotAt < wave.enemyShotIntervalMs) return;
+      wave.lastEnemyShotAt = t;
+
+      const alive = invaders.filter(v => v.alive);
+      if (alive.length === 0) return;
+
+      const byCol = new Map();
+      for (const v of alive) {
+        const key = Math.round((v.x - wave.offsetX) / wave.spacingX);
+        const prev = byCol.get(key);
+        if (!prev || v.y > prev.y) byCol.set(key, v);
+      }
+      const shooters = Array.from(byCol.values());
+      const shooter = randChoice(shooters);
+
+      enemyBullets.push({
+        x: shooter.x + shooter.w / 2 - 2,
+        y: shooter.y + shooter.h + 2,
+        w: 4,
+        h: 10,
+        vy: wave.enemyBulletSpeed,
+      });
+    }
+
+    function maybeDropPowerUp(invader) {
+      if (Math.random() > wave.dropChance) return;
+      const types = ["P", "F", "S"];
+      const t = randChoice(types);
+      const color = t === "P" ? "#ff6b6b" : t === "F" ? "#ffd93d" : "#4dd0e1";
+      powerUps.push({
+        x: invader.x + invader.w / 2 - 8,
+        y: invader.y + invader.h / 2,
+        w: 16,
+        h: 16,
+        vy: 1.5,
+        type: t,
+        color,
+      });
+    }
+    function applyPowerUp(pu) {
+      if (pu.type === "P") {
+        player.attackPower = clamp(player.attackPower + 1, 1, player.maxAttackPower);
+      } else if (pu.type === "F") {
+        player.fireCooldownMs = clamp(player.fireCooldownMs - 40, player.minFireCooldownMs, 1000);
+      } else if (pu.type === "S") {
+        player.speed = clamp(player.speed + 0.5, 3, player.maxSpeed);
+      }
+    }
+
+    function onPlayerHit() {
+      if (isPlayerInvincible()) return;
+      player.lives -= 1;
+      startInvincibility();
+      updateHUD();
+      if (player.lives <= 0) gameOver();
+    }
+    function startInvincibility() {
+      const t = now();
+      player.invincibleUntil = t + INVINCIBLE_MS;
+      player.lastFlashAt = t;
+      player.flashOn = true;
+    }
+    function isPlayerInvincible() {
+      return now() < player.invincibleUntil;
+    }
+
+    let lastTs = now();
+    function update() {
+      const current = now();
+      const dtMs = current - lastTs;
+      const dt = dtMs / 16.67;
+      lastTs = current;
+
+      if (!state.running) return;
+
+      state.elapsedMs += dtMs;
+      if (state.elapsedMs >= state.nextLevelMs) {
+        state.elapsedMs -= state.nextLevelMs;
+        state.level++;
+        wave.speedX += 0.15;
+        wave.enemyBulletSpeed = clamp(wave.enemyBulletSpeed + 0.2, 2.0, wave.enemyBulletSpeedMax);
+        wave.enemyShotIntervalMs = clamp(wave.enemyShotIntervalMs - 40, wave.minEnemyShotIntervalMs, 5000);
+        updateHUD();
+      }
+
+      const leftHeld  = keys["arrowleft"] || keys["a"];
+      const rightHeld = keys["arrowright"] || keys["d"];
+      if (leftHeld && !rightHeld)  player.x -= player.speed * dt;
+      if (rightHeld && !leftHeld)  player.x += player.speed * dt;
+      player.x = clamp(player.x, 0, canvas.width - player.w);
+
+      if (keys[" "]) tryShoot();
+
+      for (const b of bullets) b.y += b.vy * dt;
+      bullets = bullets.filter(b => b.y + b.h > 0);
+
+      let hitEdge = false;
+      for (const v of invaders) {
+        if (!v.alive) continue;
+        v.x += wave.dir * wave.speedX * dt;
+        if (v.x <= 0 || v.x + v.w >= canvas.width) hitEdge = true;
+      }
+      if (hitEdge) {
+        wave.dir *= -1;
+        for (const v of invaders) if (v.alive) v.y += wave.stepDown;
+      }
+
+      enemyShooting();
+
+      for (const eb of enemyBullets) eb.y += eb.vy * dt;
+      enemyBullets = enemyBullets.filter(eb => eb.y < canvas.height + 20);
+
+      for (const b of bullets) {
+        for (const v of invaders) {
+          if (!v.alive) continue;
+          if (rectsIntersect(b, v)) {
+            v.hp -= b.damage;
+            b.y = -9999;
+            if (v.hp <= 0) {
+              v.alive = false;
+              state.score += v.scoreValue;
+              maybeDropPowerUp(v);
+            }
+            break;
+          }
+        }
+      }
+      bullets = bullets.filter(b => b.y > -100);
+
+      if (!isPlayerInvincible()) {
+        for (const eb of enemyBullets) {
+          if (rectsIntersect(eb, player)) {
+            eb.y = canvas.height + 999;
+            onPlayerHit();
+            break;
+          }
+        }
+      }
+
+      for (const pu of powerUps) {
+        if (rectsIntersect(pu, player)) {
+          applyPowerUp(pu);
+          pu.y = canvas.height + 999;
+          updateHUD();
+        }
+      }
+
+      for (const pu of powerUps) pu.y += pu.vy * dt;
+      powerUps = powerUps.filter(pu => pu.y < canvas.height + 20);
+
+      for (const v of invaders) {
+        if (v.alive && v.y + v.h >= player.y) {
+          player.lives = 0;
+          gameOver();
+          return;
+        }
+      }
+
+      if (invaders.every(v => !v.alive)) {
+        state.level++;
+        wave.baseHP += 1;
+        spawnWave();
+        updateHUD();
+      }
+
+      if (isPlayerInvincible() && current - player.lastFlashAt >= FLASH_INTERVAL_MS) {
+        player.flashOn = !player.flashOn;
+        player.lastFlashAt = current;
+      } else if (!isPlayerInvincible()) {
+        player.flashOn = false;
+      }
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      ctx.fillStyle = isPlayerInvincible()
+        ? (player.flashOn ? "#ff3b3b" : "#3cff00")
+        : "#3cff00";
+      ctx.fillRect(player.x, player.y, player.w, player.h);
+
+      ctx.fillStyle = "#ffffff";
+      for (const b of bullets) ctx.fillRect(b.x, b.y, b.w, b.h);
+
+      ctx.fillStyle = "#ffd93d";
+      for (const eb of enemyBullets) ctx.fillRect(eb.x, eb.y, eb.w, eb.h);
+
+      for (const v of invaders) {
+        if (!v.alive) continue;
+        const hpRatio = Math.max(0, Math.min(1, v.hp / (wave.baseHP + Math.floor((state.level - 1) / 2))));
+        const r = 255;
+        const g = Math.floor(70 + 120 * hpRatio);
+        const b = Math.floor(70 + 60 * hpRatio);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(v.x, v.y, v.w, v.h);
+      }
+
+      for (const pu of powerUps) {
+        ctx.fillStyle = pu.color;
+        ctx.fillRect(pu.x, pu.y, pu.w, pu.h);
+        ctx.fillStyle = "#000";
+        ctx.font = "bold 12px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(pu.type, pu.x + pu.w / 2, pu.y + pu.h / 2 + 0.5);
+      }
+
+      if (!state.running) {
+        ctx.fillStyle = "rgba(0,0,0,0.6)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#fff";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = "bold 36px system-ui, sans-serif";
+        ctx.fillText("GAME OVER", canvas.width / 2, canvas.height / 2 - 10);
+        ctx.font = "16px system-ui, sans-serif";
+        ctx.fillText("Press R to Restart", canvas.width / 2, canvas.height / 2 + 24);
+      }
+    }
+
+    function gameOver() {
+      state.running = false;
+      updateHUD();
+    }
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    initGame();
+    loop();
+  </script>
+</body>
+</html>
