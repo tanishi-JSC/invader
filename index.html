@@ -140,7 +140,7 @@
       }
       wave.speedX = 1.0 + (state.level - 1) * 0.25;
       wave.enemyBulletSpeed = clamp(2.0 + (state.level - 1) * 0.25, 2.0, wave.enemyBulletSpeedMax);
-      wave.enemyShotIntervalMs = clamp(1200 - (state.level - 1) * 70, wave.minEnemyShotIntervalMs, 99999);
+      wave.enemyShotIntervalMs = clamp(1200 - (state.level - 1) * 80, wave.minEnemyShotIntervalMs, 99999);
       wave.dir = 1;
     }
 
